@@ -176,9 +176,6 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         # Track if backfill has been initiated to prevent race condition
         # where recorder hasn't committed stats yet and backfill runs again
         self._backfill_initiated: dict[str, bool] = {}
-        # Track which accounts have already had the Dominion-reported-cost
-        # migration applied this run, so we don't re-check on every poll.
-        self._cost_migration_checked: dict[str, bool] = {}
 
         @callback
         def _dummy_listener() -> None:
@@ -308,16 +305,6 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 else UnitOfVolume.CUBIC_FEET
             )
 
-            # Placeholder hook (currently a no-op): pre-existing cost
-            # statistics from older versions that self-calculated cost via a
-            # rate schedule are left untouched. All newly written cost
-            # statistics use Dominion-reported cost going forward.
-            if not self._cost_migration_checked.get(account, False):
-                await self._migrate_cost_statistics_if_needed(
-                    account, cost_statistic_id, name_prefix, forecast
-                )
-                self._cost_migration_checked[account] = True
-
             # Check if we have existing statistics
             last_stat = await get_instance(self.hass).async_add_executor_job(
                 get_last_statistics,
@@ -384,25 +371,6 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 )
 
         return last_changed_per_account
-
-    async def _migrate_cost_statistics_if_needed(
-        self,
-        account: str,
-        cost_statistic_id: str,
-        name_prefix: Template,
-        forecast: Forecast | None,
-    ) -> None:
-        """
-        No-op placeholder for existing users' pre-existing cost statistics.
-
-        Old (estimated) cost statistics from prior versions of this
-        integration are left exactly as they are. No historical rewrite or
-        splicing is performed. Going forward, all newly written cost
-        statistics (both backfill and incremental update) use
-        Dominion-reported cost via ``DominionSC.async_get_cost_reads``
-        instead of the removed rate-schedule/fixed-rate calculation.
-        """
-        return
 
     @staticmethod
     def _bucket_cost_reads(cost_reads: list[CostRead]) -> dict[datetime, float]:
@@ -589,7 +557,9 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 )
 
         today = date.today()
-        data_date = today - timedelta(days=1)  # Yesterday is the most recent complete day
+        data_date = today - timedelta(
+            days=1
+        )  # Yesterday is the most recent complete day
 
         _LOGGER.debug(
             "Date comparison: last_stat_date=%s, data_date=%s",
@@ -730,7 +700,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         place. Hours whose freshly-fetched value exactly matches what's
         already stored are still recomputed for their sum (needed for
         correctness once an earlier hour in the window changes) but this is
-        a cheap, idempotent no-op when nothing in the window actually changed.
+        cheap, and writes nothing when nothing in the window actually changed.
         """
         tz = await dt_util.async_get_time_zone(self.api.get_timezone())
         start = datetime.combine(start_date, datetime.min.time()).replace(tzinfo=tz)
@@ -813,7 +783,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                     recorded.consumption_baseline_sum,
                 )
             )
-            cost_statistics, cost_sum = ([], cost_sum)
+            cost_statistics: list[StatisticData] = []
             cost_corrected = False
             if metadata.cost_id:
                 cost_statistics, cost_sum, cost_corrected = (
@@ -841,8 +811,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
 
         if not consumption_statistics and not cost_statistics:
             _LOGGER.debug(
-                "No new or corrected statistics for %s "
-                "(lookback window unchanged)",
+                "No new or corrected statistics for %s (lookback window unchanged)",
                 metadata.consumption_id,
             )
             if last_stat_dt:

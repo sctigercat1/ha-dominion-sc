@@ -1,4 +1,5 @@
-"""Tests for logins that hold more than one Dominion account.
+"""
+Tests for logins that hold more than one Dominion account.
 
 Covers issue #2 (an old closed account next to the active one) and choosing
 between several open accounts. Every value below is made up.
@@ -31,8 +32,14 @@ SELECTED = json.dumps({"data": True, "fieldMessages": [], "responseType": 0})
 SELECT_URL = "/fusionapi/AccountManagementWebApi/SelectAccount/"
 
 
-def _account(ending: str, address: str, encrypted: str, *, closed: bool = False,
-             final_bill: bool | None = None) -> dict[str, Any]:
+def _account(
+    ending: str,
+    address: str,
+    encrypted: str,
+    *,
+    closed: bool = False,
+    final_bill: bool | None = None,
+) -> dict[str, Any]:
     """Build one ``accountListing`` entry shaped like Dominion's."""
     return {
         "accountNumberFormatted": ending,
@@ -81,6 +88,7 @@ class FakeDominion:
         init_response: str | None = None,
         loaded_override: str | None = None,
     ) -> None:
+        """Set what the fake serves and how its answers can be bent."""
         self.listing = listing
         self.select_response = select_response
         self.init_response = init_response
@@ -90,9 +98,18 @@ class FakeDominion:
 
     @property
     def urls(self) -> list[str]:
+        """Return the URL of every request made so far."""
         return [url for _, url, _ in self.calls]
 
-    async def call_api(self, handler, method, url, headers, json_data=None):  # noqa: ANN001
+    async def call_api(  # noqa: PLR0911
+        self,
+        handler: object,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        json_data: dict[str, Any] | None = None,
+    ) -> str:
+        """Answer one request the way Dominion would."""
         self.calls.append((method, url, json_data))
         if url.endswith("/access/#login") or url.rstrip("/").endswith("com"):
             return PAGE
@@ -130,13 +147,16 @@ class FakeDominion:
                     }
                 }
             )
-        raise AssertionError(f"unexpected request: {url}")
+        msg = f"unexpected request: {url}"
+        raise AssertionError(msg)
 
 
-async def _login(fake: FakeDominion, account: AccountChoice | None = None) -> DominionSC:
+async def _login(
+    fake: FakeDominion, account: AccountChoice | None = None
+) -> DominionSC:
     api = DominionSC(MagicMock(), "user", "pass", {"tfa_token": "tfa"}, account)
 
-    async def call_api(self, method, url, headers, json_data=None):  # noqa: ANN001
+    async def call_api(self, method, url, headers, json_data=None) -> str:  # noqa: ANN001
         return await fake.call_api(self, method, url, headers, json_data)
 
     with patch.object(DominionSCURLHandler, "call_api", new=call_api):
@@ -191,8 +211,9 @@ async def test_open_account_is_selected_before_it_is_loaded() -> None:
 
 async def test_account_on_its_final_bill_is_not_open() -> None:
     """An account that is not closed yet but on its final bill is skipped."""
-    ending = _account("3-9052", "1 MAIN ST APT 112", "encrypted-closed",
-                      closed=False, final_bill=True)
+    ending = _account(
+        "3-9052", "1 MAIN ST APT 112", "encrypted-closed", closed=False, final_bill=True
+    )
     fake = FakeDominion(_listing(ending, OPEN))
 
     await _login(fake)
@@ -202,7 +223,9 @@ async def test_account_on_its_final_bill_is_not_open() -> None:
 
 async def test_refused_selection_stops_login() -> None:
     """If Dominion does not confirm the selection, nothing is loaded."""
-    fake = FakeDominion(_listing(CLOSED, OPEN), select_response=json.dumps({"data": False}))
+    fake = FakeDominion(
+        _listing(CLOSED, OPEN), select_response=json.dumps({"data": False})
+    )
 
     with pytest.raises(ApiException, match="did not accept"):
         await _login(fake)
@@ -323,7 +346,9 @@ def test_choice_is_told_apart_by_address_when_endings_match() -> None:
     first = _account("7-4410", "1 MAIN ST", "encrypted-a")
     second = _account("7-4410", "2 OAK ST", "encrypted-b")
 
-    chosen = choose_account(_listing(first, second), AccountChoice("7-4410", "2 OAK ST"))
+    chosen = choose_account(
+        _listing(first, second), AccountChoice("7-4410", "2 OAK ST")
+    )
 
     assert chosen is second
 
@@ -349,8 +374,13 @@ def test_account_choice_is_stored_and_rebuilt() -> None:
 
 @pytest.mark.parametrize(
     "stored",
-    [None, "text", {}, {"account_ending": 1, "service_address": "x"},
-     {"account_ending": "", "service_address": ""}],
+    [
+        None,
+        "text",
+        {},
+        {"account_ending": 1, "service_address": "x"},
+        {"account_ending": "", "service_address": ""},
+    ],
 )
 def test_unusable_stored_choice_is_ignored(stored: Any) -> None:
     """Anything that isn't a usable choice reads as no choice."""
@@ -375,7 +405,10 @@ def test_similar_addresses_are_told_apart() -> None:
     short = _account("1-1111", "1 MAIN ST", "encrypted-a")
     long = _account("2-2222", "11 MAIN ST", "encrypted-b")
 
-    assert find_loaded_account("11 MAIN ST (*-****-***2-2222)", _listing(short, long)) is long
+    assert (
+        find_loaded_account("11 MAIN ST (*-****-***2-2222)", _listing(short, long))
+        is long
+    )
 
 
 def test_loaded_account_with_a_shared_ending_is_matched_by_address() -> None:
@@ -383,7 +416,10 @@ def test_loaded_account_with_a_shared_ending_is_matched_by_address() -> None:
     first = _account("7-4410", "1 MAIN ST", "encrypted-a")
     second = _account("7-4410", "2 OAK ST", "encrypted-b")
 
-    assert find_loaded_account("2 OAK ST (*-****-***7-4410)", _listing(first, second)) is second
+    assert (
+        find_loaded_account("2 OAK ST (*-****-***7-4410)", _listing(first, second))
+        is second
+    )
 
 
 # ---------------------------------------------------------------------------

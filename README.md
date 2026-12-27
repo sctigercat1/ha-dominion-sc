@@ -8,9 +8,7 @@ A Home Assistant custom integration for Dominion Energy South Carolina customers
 
 ## Features
 
-- **Hourly Interval Energy Usage Data**: Track your energy consumption with hourly granularity
-- **Hourly Dominion-Reported Cost**: Cost is retrieved directly from Dominion Energy's own reported figures at hourly granularity for your current billing cycle, rather than estimated from a published rate schedule
-- **Automatic Correction Handling**: If Dominion revises a previously-reported hour's consumption or cost (which can happen a day or two after it was first reported), the corrected value is detected on the next poll and the stored statistic is updated to match
+- **Hourly Interval Energy Usage & Cost Data**: Track your energy consumption & cost with hourly granularity
 - **Billing Information**: Monitor current billing cycle costs and forecasts
 - **Energy Dashboard Compatibility**: Seamlessly integrate with Home Assistant's Energy Dashboard
 - **Automatic Updates**: Data refreshes every 12 hours
@@ -69,14 +67,7 @@ Cost is pulled directly from Dominion Energy's own reported per-interval cost fi
 The trade-off is availability: Dominion only exposes this data at hourly granularity for your **current, still-open billing cycle**. It is not available for prior (closed) billing cycles, so:
 
 - Cost statistics are only ever fetched and inserted for the current billing cycle, regardless of whether extended consumption backfill is enabled.
-- There is no option to backfill cost for past billing cycles.
-- The options flow has no cost-related settings to change after setup.
-
-### Correction Handling
-
-Dominion sometimes revises a previously-reported hour's consumption or cost a day or two after it was first reported (for example, a meter-read correction). On every poll, this integration re-checks the last several days of data (not just newly-missing hours) and compares the freshly-fetched values against what's already stored. If a previously-recorded hour's value has changed, the corrected value — and every subsequent hour's cumulative sum in that statistic series — is rewritten to stay consistent. Unchanged hours are left untouched, so this is a no-op on most polls.
-
-This only covers the recent lookback window (a few days); a correction to older, already-finalized data will not be picked up automatically.
+- There is no option to backfill cost for past billing cycles at this time.
 
 ## Removal
 

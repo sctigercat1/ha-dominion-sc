@@ -77,14 +77,6 @@
       }
     }
   },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Dominion Energy SC",
-        "description": "There are currently no configurable options for this integration. Cost is always retrieved directly from Dominion Energy's own reported figures."
-      }
-    }
-  },
   "entity": {
     "sensor": {
       "cost_to_date": {

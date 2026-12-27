@@ -18,8 +18,6 @@ from custom_components.dominionsc.api import (
 from custom_components.dominionsc.config_flow import (
     CONF_TFA_CODE,
     CONF_TFA_METHOD,
-    DominionSCConfigFlow,
-    DominionSCOptionsFlow,
     _validate_login,
 )
 from custom_components.dominionsc.const import (
@@ -31,18 +29,6 @@ from custom_components.dominionsc.const import (
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _make_entry(hass: HomeAssistant, user_input: dict) -> MockConfigEntry:
-    """Register a config entry directly, bypassing the flow."""
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        data=user_input,
-        options={},
-        title=f"Dominion Energy SC ({user_input[CONF_USERNAME]})",
-    )
-    entry.add_to_hass(hass)
-    return entry
 
 
 async def _login_to_backfill(hass: HomeAssistant, user_input: dict) -> dict:
@@ -635,29 +621,6 @@ async def test_reauth_flow_with_tfa(
 
 
 # ---------------------------------------------------------------------------
-# Options flow — stub (no configurable options; cost is always Dominion-reported)
-# ---------------------------------------------------------------------------
-
-
-async def test_options_flow_noop(
-    hass: HomeAssistant,
-    mock_setup_entry: AsyncMock,
-    user_input: dict,
-) -> None:
-    """Opening and submitting the options flow with no fields saves an empty entry."""
-    entry = _make_entry(hass, user_input)
-    result = await hass.config_entries.options.async_init(entry.entry_id)
-
-    assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "init"
-
-    result = await hass.config_entries.options.async_configure(result["flow_id"], {})
-
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["data"] == {}
-
-
-# ---------------------------------------------------------------------------
 # Utility
 # ---------------------------------------------------------------------------
 
@@ -668,10 +631,3 @@ async def test_validate_login_helper(
     """The _validate_login helper instantiates the API and calls async_login."""
     await _validate_login(hass, {CONF_USERNAME: "test", CONF_PASSWORD: "test"})
     assert mock_dominionsc_api.async_login.called
-
-
-def test_async_get_options_flow(hass: HomeAssistant) -> None:
-    """async_get_options_flow returns a DominionSCOptionsFlow instance."""
-    entry = MockConfigEntry(domain=DOMAIN, data={})
-    flow = DominionSCConfigFlow.async_get_options_flow(entry)
-    assert isinstance(flow, DominionSCOptionsFlow)

@@ -9,10 +9,8 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.config_entries import (
     SOURCE_REAUTH,
-    ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlow,
 )
 from homeassistant.const import CONF_NAME, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
@@ -72,12 +70,6 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
         self._options: dict[str, Any] = {}
         self._account_choices: list[AccountChoice] = []
         self.tfa_handler: DominionSCTFAHandler | None = None
-
-    @staticmethod
-    @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
-        """Get the options flow for this handler."""
-        return DominionSCOptionsFlow(config_entry)
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -204,7 +196,8 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     async def _async_check_accounts(self) -> ConfigFlowResult:
-        """Find out whether an account has to be chosen, now that the login works.
+        """
+        Find out whether an account has to be chosen, now that the login works.
 
         Setting up with a security code never reaches the account listing, so
         without this check a login with several open accounts would only fail
@@ -279,7 +272,8 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_backfill_options(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Ask user if they want to backfill up to 365 days of consumption data.
+        """
+        Ask user if they want to backfill up to 365 days of consumption data.
 
         Cost is always Dominion-reported and always scoped to the current
         billing cycle, so there is no separate extended-cost option here
@@ -364,31 +358,4 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
             errors=errors,
             description_placeholders={CONF_NAME: reauth_entry.title},
-        )
-
-
-class DominionSCOptionsFlow(OptionsFlow):
-    """Handle options flow for Dominion Energy SC.
-
-    Cost is always Dominion-reported now, so there is nothing left to
-    configure post-setup. This flow is kept as a stub (rather than removed
-    entirely) so ``async_get_options_flow`` on the config flow above still
-    has something valid to return, and so a future option can be added here
-    without another structural change.
-    """
-
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        """Initialize options flow."""
-        self._config_entry = config_entry
-
-    async def async_step_init(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Show a no-op options form."""
-        if user_input is not None:
-            return self.async_create_entry(title="", data={})
-
-        return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema({}),
         )

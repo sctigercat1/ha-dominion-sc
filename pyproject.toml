@@ -68,6 +68,15 @@ ignore = [
     "FBT001",
 ]
 
+[tool.ruff.lint.per-file-ignores]
+# api.py is the former standalone dominion-sc-power library. Its exception
+# classes (CannotConnect, InvalidAuth, ...) are part of the interface used by
+# the config flow, coordinator and tests, and follow the usual Home Assistant
+# names, so they keep their names; its messages are written inline.
+"custom_components/dominionsc/api.py" = ["EM101", "EM102", "N818", "TRY003"]
+# Tests exercise private helpers on purpose.
+"tests/*" = ["SLF001"]
+
 [tool.ruff.lint.flake8-pytest-style]
 fixture-parentheses = false
 

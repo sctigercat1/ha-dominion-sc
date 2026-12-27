@@ -1,4 +1,5 @@
-"""Unit tests for statistic row building, including correction handling.
+"""
+Unit tests for statistic row building, including correction handling.
 
 These test the pure/static helper methods on DominionSCCoordinator directly
 (``_build_statistic_rows``, ``_build_corrected_statistic_rows``, and the
@@ -46,13 +47,13 @@ def test_build_statistic_rows_appends_sequentially() -> None:
     hourly = {H0: 100.0, H1: 150.0, H2: 200.0}
     rows, final_sum = DominionSCCoordinator._build_statistic_rows(hourly, 0.0)
 
-    assert [r.start for r in rows] == [H0, H1, H2]
-    assert [r.state for r in rows] == [100.0, 150.0, 200.0]
-    assert [r.sum for r in rows] == [100.0, 250.0, 450.0]
+    assert [r["start"] for r in rows] == [H0, H1, H2]
+    assert [r["state"] for r in rows] == [100.0, 150.0, 200.0]
+    assert [r["sum"] for r in rows] == [100.0, 250.0, 450.0]
     assert final_sum == 450.0
 
 
-def test_corrected_rows_no_change_is_noop() -> None:
+def test_corrected_rows_no_change_writes_nothing() -> None:
     """When fetched values exactly match what's stored, nothing is written."""
     existing = {H0: 100.0, H1: 150.0, H2: 200.0}
     fresh = {H0: 100.0, H1: 150.0, H2: 200.0}
@@ -77,26 +78,26 @@ def test_corrected_rows_mid_window_correction() -> None:
 
     assert corrected is True
     # H0 is untouched (matches); H1 and H2 are rewritten.
-    assert [r.start for r in rows] == [H1, H2]
-    assert rows[0].state == 175.0
-    assert rows[0].sum == 1000.0 + 100.0 + 175.0
-    assert rows[1].state == 200.0
-    assert rows[1].sum == 1000.0 + 100.0 + 175.0 + 200.0
-    assert final_sum == rows[-1].sum
+    assert [r["start"] for r in rows] == [H1, H2]
+    assert rows[0]["state"] == 175.0
+    assert rows[0]["sum"] == 1000.0 + 100.0 + 175.0
+    assert rows[1]["state"] == 200.0
+    assert rows[1]["sum"] == 1000.0 + 100.0 + 175.0 + 200.0
+    assert final_sum == rows[-1]["sum"]
 
 
 def test_corrected_rows_new_hour_appended() -> None:
-    """A brand-new hour beyond what's stored is appended without disturbing earlier hours."""
+    """A brand-new hour beyond what's stored is appended; earlier hours are kept."""
     existing = {H0: 100.0, H1: 150.0}
     fresh = {H0: 100.0, H1: 150.0, H2: 200.0}  # H2 is new
 
-    rows, final_sum, corrected = DominionSCCoordinator._build_corrected_statistic_rows(
+    rows, final_sum, _corrected = DominionSCCoordinator._build_corrected_statistic_rows(
         fresh, existing, baseline_sum=1000.0
     )
 
-    assert [r.start for r in rows] == [H2]
-    assert rows[0].sum == 1000.0 + 100.0 + 150.0 + 200.0
-    assert final_sum == rows[0].sum
+    assert [r["start"] for r in rows] == [H2]
+    assert rows[0]["sum"] == 1000.0 + 100.0 + 150.0 + 200.0
+    assert final_sum == rows[0]["sum"]
 
 
 def test_corrected_rows_correction_and_new_hour_combined() -> None:
@@ -109,12 +110,12 @@ def test_corrected_rows_correction_and_new_hour_combined() -> None:
     )
 
     assert corrected is True
-    assert [r.start for r in rows] == [H1, H2, H3]
+    assert [r["start"] for r in rows] == [H1, H2, H3]
     running = 1000.0 + 100.0
     for row, expected_value in zip(rows, [175.0, 200.0, 50.0], strict=True):
         running += expected_value
-        assert row.state == expected_value
-        assert row.sum == running
+        assert row["state"] == expected_value
+        assert row["sum"] == running
     assert final_sum == running
 
 
@@ -135,17 +136,18 @@ def test_corrected_rows_empty_existing_is_all_new() -> None:
     """No prior data at all: every fetched hour is treated as new and written."""
     fresh = {H0: 100.0, H1: 150.0}
 
-    rows, final_sum, corrected = DominionSCCoordinator._build_corrected_statistic_rows(
+    rows, final_sum, _corrected = DominionSCCoordinator._build_corrected_statistic_rows(
         fresh, {}, baseline_sum=0.0
     )
 
-    assert [r.start for r in rows] == [H0, H1]
-    assert [r.sum for r in rows] == [100.0, 250.0]
+    assert [r["start"] for r in rows] == [H0, H1]
+    assert [r["sum"] for r in rows] == [100.0, 250.0]
     assert final_sum == 250.0
 
 
 def test_build_statistic_rows_preserves_legitimate_zero_values() -> None:
-    """A whole day of genuine zero usage (e.g. gas, nobody home) is written as
+    """
+    A whole day of genuine zero usage (e.g. gas, nobody home) is written as
     zero, not discarded.
 
     Dominion releases data in complete day-chunks; a day that hasn't been
@@ -156,30 +158,30 @@ def test_build_statistic_rows_preserves_legitimate_zero_values() -> None:
     should be written as-is.
     """
     # A full day (24 hours) of legitimate zero gas usage.
-    all_zero_day = {
-        datetime(2026, 9, 18, h, tzinfo=UTC): 0.0 for h in range(24)
-    }
+    all_zero_day = {datetime(2026, 9, 18, h, tzinfo=UTC): 0.0 for h in range(24)}
 
     rows, final_sum = DominionSCCoordinator._build_statistic_rows(all_zero_day, 500.0)
 
     assert len(rows) == 24
-    assert all(r.state == 0.0 for r in rows)
+    assert all(r["state"] == 0.0 for r in rows)
     # Sum is unchanged since every added value is zero, but rows still exist.
     assert final_sum == 500.0
-    assert rows[-1].sum == 500.0
+    assert rows[-1]["sum"] == 500.0
 
 
 def test_corrected_rows_preserves_legitimate_zero_values() -> None:
-    """The correction path also writes newly-reported all-zero hours, not just
-    non-zero ones."""
+    """
+    The correction path also writes newly-reported all-zero hours, not just
+    non-zero ones.
+    """
     existing = {H0: 120.0}
     # H1 and H2 are newly reported, both legitimately zero.
     fresh = {H0: 120.0, H1: 0.0, H2: 0.0}
 
-    rows, final_sum, corrected = DominionSCCoordinator._build_corrected_statistic_rows(
+    rows, final_sum, _corrected = DominionSCCoordinator._build_corrected_statistic_rows(
         fresh, existing, baseline_sum=1000.0
     )
 
-    assert [r.start for r in rows] == [H1, H2]
-    assert [r.state for r in rows] == [0.0, 0.0]
+    assert [r["start"] for r in rows] == [H1, H2]
+    assert [r["state"] for r in rows] == [0.0, 0.0]
     assert final_sum == 1000.0 + 120.0 + 0.0 + 0.0
