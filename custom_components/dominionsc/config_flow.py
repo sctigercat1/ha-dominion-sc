@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from datetime import date
 from typing import Any
 
 import voluptuous as vol
@@ -20,34 +19,25 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.typing import VolDictType
 
-from dominionsc import (
+from .api import (
+    AccountChoice,
+    AccountSelectionRequired,
     ApiException,
     CannotConnect,
     DominionSC,
     DominionSCTFAHandler,
     InvalidAuth,
     MfaChallenge,
+    UnsupportedAccounts,
     create_cookie_jar,
 )
-
 from .const import (
     COMMON_NAME,
-    CONF_COST_MODE,
+    CONF_ACCOUNT,
     CONF_EXTENDED_BACKFILL,
-    CONF_EXTENDED_COST_BACKFILL,
-    CONF_FIXED_RATE,
     CONF_LOGIN_DATA,
-    COST_MODE_FIXED,
-    COST_MODE_NONE,
-    COST_MODE_RATE_8,
-    DEFAULT_FIXED_RATE,
     DOMAIN,
 )
-from .rates import TIERED_RATE_REGISTRY, build_cost_mode_choices
-
-CONF_RECALCULATE_HISTORY = "recalculate_history"
-CONF_RECALC_START_DATE = "recalc_start_date"
-CONF_RECALC_END_DATE = "recalc_end_date"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,6 +55,7 @@ async def _validate_login(
         data[CONF_USERNAME],
         data[CONF_PASSWORD],
         data.get(CONF_LOGIN_DATA),
+        AccountChoice.from_dict(data.get(CONF_ACCOUNT)),
     )
     _LOGGER.debug("API: async_login")
     await api.async_login()
@@ -79,6 +70,7 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
         """Initialize a new DominionSCConfigFlow."""
         self._data: dict[str, Any] = {}
         self._options: dict[str, Any] = {}
+        self._account_choices: list[AccountChoice] = []
         self.tfa_handler: DominionSCTFAHandler | None = None
 
     @staticmethod
@@ -108,8 +100,13 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
                 self.tfa_handler = exc.handler
                 _LOGGER.debug("API: async_step_tfa_options")
                 return await self.async_step_tfa_options()
+            except AccountSelectionRequired as exc:
+                self._account_choices = exc.accounts
+                return await self.async_step_select_account()
             except InvalidAuth:
                 errors["base"] = "invalid_auth"
+            except UnsupportedAccounts:
+                errors["base"] = "unsupported_accounts"
             except CannotConnect:
                 errors["base"] = "cannot_connect"
             except ApiException as err:
@@ -159,7 +156,6 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
         except ApiException as err:
             _LOGGER.error("API structure error getting TFA options: %s", err)
             errors["base"] = "unknown"
-            # Show error to user instead of proceeding
             return self.async_show_form(
                 step_id="tfa_options",
                 data_schema=vol.Schema({}),
@@ -197,11 +193,7 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "unknown"
             else:
                 self._data[CONF_LOGIN_DATA] = login_data
-                if self.source == SOURCE_REAUTH:
-                    return self.async_update_reload_and_abort(
-                        self._get_reauth_entry(), data=self._data
-                    )
-                return await self.async_step_backfill_options()
+                return await self._async_check_accounts()
 
         return self.async_show_form(
             step_id="tfa_code",
@@ -211,76 +203,98 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_backfill_options(
+    async def _async_check_accounts(self) -> ConfigFlowResult:
+        """Find out whether an account has to be chosen, now that the login works.
+
+        Setting up with a security code never reaches the account listing, so
+        without this check a login with several open accounts would only fail
+        after the entry had been created.
+        """
+        try:
+            await _validate_login(self.hass, self._data)
+        except AccountSelectionRequired as exc:
+            self._account_choices = exc.accounts
+            return await self.async_step_select_account()
+        except (
+            ApiException,
+            CannotConnect,
+            InvalidAuth,
+            MfaChallenge,
+            UnsupportedAccounts,
+        ) as err:
+            # The security code is used up, so the flow carries on as it did
+            # before this check existed. A real problem shows up when the entry
+            # is set up.
+            _LOGGER.debug(
+                "Could not check for several accounts: %s", type(err).__name__
+            )
+        return await self._async_finish_login()
+
+    async def _async_finish_login(self) -> ConfigFlowResult:
+        """Continue once the login and the account are settled."""
+        if self.source == SOURCE_REAUTH:
+            return self.async_update_reload_and_abort(
+                self._get_reauth_entry(), data=self._data
+            )
+        return await self.async_step_backfill_options()
+
+    async def async_step_select_account(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Ask user if they want to backfill up to 365 days of data."""
+        """Ask which account to use when the login holds several open accounts."""
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            if (
-                user_input[CONF_EXTENDED_COST_BACKFILL]
-                and not user_input[CONF_EXTENDED_BACKFILL]
-            ):
-                errors["base"] = "invalid_backfill_selection"
+            choice = self._account_choices[int(user_input[CONF_ACCOUNT])]
+            data = {**self._data, CONF_ACCOUNT: choice.as_dict()}
+            try:
+                await _validate_login(self.hass, data)
+            except AccountSelectionRequired as exc:
+                # The chosen account closed or left the login in the meantime.
+                self._account_choices = exc.accounts
+                errors["base"] = "account_unavailable"
+            except (InvalidAuth, MfaChallenge):
+                errors["base"] = "invalid_auth"
+            except UnsupportedAccounts:
+                errors["base"] = "unsupported_accounts"
+            except CannotConnect:
+                errors["base"] = "cannot_connect"
+            except ApiException as err:
+                _LOGGER.error("API structure error during account selection: %s", err)
+                errors["base"] = "unknown"
             else:
-                if user_input[CONF_EXTENDED_BACKFILL]:
-                    self._options[CONF_EXTENDED_BACKFILL] = True
-                if user_input[CONF_EXTENDED_COST_BACKFILL]:
-                    self._options[CONF_EXTENDED_COST_BACKFILL] = True
-                return await self.async_step_cost_mode()
+                self._data = data
+                return await self._async_finish_login()
+
+        choices = {
+            str(index): choice.label
+            for index, choice in enumerate(self._account_choices)
+        }
+        return self.async_show_form(
+            step_id="select_account",
+            data_schema=vol.Schema({vol.Required(CONF_ACCOUNT): vol.In(choices)}),
+            errors=errors,
+        )
+
+    async def async_step_backfill_options(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask user if they want to backfill up to 365 days of consumption data.
+
+        Cost is always Dominion-reported and always scoped to the current
+        billing cycle, so there is no separate extended-cost option here
+        anymore (see async_step_backfill_options in previous versions).
+        """
+        if user_input is not None:
+            if user_input[CONF_EXTENDED_BACKFILL]:
+                self._options[CONF_EXTENDED_BACKFILL] = True
+            return self._async_create_dominionsc_entry(self._data)
 
         return self.async_show_form(
             step_id="backfill_options",
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_EXTENDED_BACKFILL, default=False): bool,
-                    vol.Required(CONF_EXTENDED_COST_BACKFILL, default=False): bool,
-                }
-            ),
-            errors=errors,
-        )
-
-    async def async_step_cost_mode(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Select cost calculation mode during initial setup."""
-        if user_input is not None:
-            mode = user_input[CONF_COST_MODE]
-            if mode == COST_MODE_FIXED:
-                return await self.async_step_cost_mode_fixed_rate()
-            self._options[CONF_COST_MODE] = mode
-            return self._async_create_dominionsc_entry(self._data)
-
-        mode_choices = build_cost_mode_choices()
-
-        return self.async_show_form(
-            step_id="cost_mode",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_COST_MODE, default=COST_MODE_RATE_8): vol.In(
-                        mode_choices
-                    ),
-                }
-            ),
-        )
-
-    async def async_step_cost_mode_fixed_rate(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Configure a custom fixed rate during initial setup."""
-        if user_input is not None:
-            self._options[CONF_COST_MODE] = COST_MODE_FIXED
-            self._options[CONF_FIXED_RATE] = user_input[CONF_FIXED_RATE]
-            return self._async_create_dominionsc_entry(self._data)
-
-        return self.async_show_form(
-            step_id="cost_mode_fixed_rate",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_FIXED_RATE, default=DEFAULT_FIXED_RATE
-                    ): vol.Coerce(float),
                 }
             ),
         )
@@ -323,8 +337,13 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
             except MfaChallenge as exc:
                 self.tfa_handler = exc.handler
                 return await self.async_step_tfa_options()
+            except AccountSelectionRequired as exc:
+                self._account_choices = exc.accounts
+                return await self.async_step_select_account()
             except InvalidAuth:
                 errors["base"] = "invalid_auth"
+            except UnsupportedAccounts:
+                errors["base"] = "unsupported_accounts"
             except CannotConnect:
                 errors["base"] = "cannot_connect"
             except ApiException as err:
@@ -349,168 +368,27 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class DominionSCOptionsFlow(OptionsFlow):
-    """Handle options flow for Dominion Energy SC."""
+    """Handle options flow for Dominion Energy SC.
+
+    Cost is always Dominion-reported now, so there is nothing left to
+    configure post-setup. This flow is kept as a stub (rather than removed
+    entirely) so ``async_get_options_flow`` on the config flow above still
+    has something valid to return, and so a future option can be added here
+    without another structural change.
+    """
 
     def __init__(self, config_entry: ConfigEntry) -> None:
         """Initialize options flow."""
         self._config_entry = config_entry
-        self._selected_mode: str | None = None
-        self._new_options: dict[str, Any] = {}
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Step 1: Select cost calculation mode."""
-        # Guard: block changes while a background recalculation is running.
-        coordinator = self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
-        if coordinator is not None and coordinator.recalculation_lock.locked():
-            return self.async_show_form(
-                step_id="init",
-                data_schema=vol.Schema({}),
-                errors={"base": "recalculation_in_progress"},
-            )
-
+        """Show a no-op options form."""
         if user_input is not None:
-            self._selected_mode = user_input[CONF_COST_MODE]
-
-            if self._selected_mode == COST_MODE_FIXED:
-                return await self.async_step_fixed_rate()
-            if self._selected_mode in TIERED_RATE_REGISTRY:
-                self._new_options[CONF_COST_MODE] = self._selected_mode
-                return await self.async_step_recalculate_history()
-            # No cost calculation - skip history recalculation (nothing to calculate)
-            return self.async_create_entry(
-                title="", data={CONF_COST_MODE: COST_MODE_NONE}
-            )
-
-        current_options = self._config_entry.options
-
-        mode_choices = build_cost_mode_choices()
+            return self.async_create_entry(title="", data={})
 
         return self.async_show_form(
             step_id="init",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_COST_MODE,
-                        default=current_options.get(CONF_COST_MODE, COST_MODE_RATE_8),
-                    ): vol.In(mode_choices),
-                }
-            ),
+            data_schema=vol.Schema({}),
         )
-
-    async def async_step_fixed_rate(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step 2a: Configure fixed rate."""
-        if user_input is not None:
-            self._new_options[CONF_COST_MODE] = COST_MODE_FIXED
-            self._new_options[CONF_FIXED_RATE] = user_input[CONF_FIXED_RATE]
-            return await self.async_step_recalculate_history()
-
-        current_options = self._config_entry.options
-
-        return self.async_show_form(
-            step_id="fixed_rate",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_FIXED_RATE,
-                        default=current_options.get(
-                            CONF_FIXED_RATE, DEFAULT_FIXED_RATE
-                        ),
-                    ): vol.Coerce(float),
-                }
-            ),
-        )
-
-    async def async_step_recalculate_history(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step 3: Ask if the user wants to recalculate historic cost records."""
-        if user_input is not None:
-            if user_input.get(CONF_RECALCULATE_HISTORY, False):
-                return await self.async_step_recalculate_date_range()
-            # No recalculation requested — save options and finish
-            return self.async_create_entry(title="", data=self._new_options)
-
-        old_mode = self._config_entry.options.get(CONF_COST_MODE, COST_MODE_RATE_8)
-        new_mode = self._new_options.get(CONF_COST_MODE, COST_MODE_RATE_8)
-        mode_changed = old_mode != new_mode
-
-        return self.async_show_form(
-            step_id="recalculate_history",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_RECALCULATE_HISTORY,
-                        default=mode_changed,
-                    ): bool,
-                }
-            ),
-            description_placeholders={
-                "old_mode": _cost_mode_label(old_mode),
-                "new_mode": _cost_mode_label(new_mode),
-            },
-        )
-
-    async def async_step_recalculate_date_range(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step 4: Select the date range for historic recalculation."""
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            start_str = user_input.get(CONF_RECALC_START_DATE, "")
-            end_str = user_input.get(CONF_RECALC_END_DATE, "")
-            try:
-                start_date = date.fromisoformat(str(start_str))
-                end_date = date.fromisoformat(str(end_str))
-            except (ValueError, TypeError):
-                errors["base"] = "invalid_date_format"
-            else:
-                if end_date < start_date:
-                    errors["base"] = "end_before_start"
-                elif end_date > date.today():
-                    errors["base"] = "end_in_future"
-                else:
-                    # Trigger async recalculation via coordinator
-                    coordinator = self.hass.data[DOMAIN][self._config_entry.entry_id]
-                    self.hass.async_create_task(
-                        coordinator.async_recalculate_historic_costs(
-                            start_date=start_date,
-                            end_date=end_date,
-                            new_options=self._new_options,
-                        )
-                    )
-                    return self.async_create_entry(title="", data=self._new_options)
-
-        today = date.today()
-        default_start = date(today.year, today.month, 1)
-
-        return self.async_show_form(
-            step_id="recalculate_date_range",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_RECALC_START_DATE,
-                        default=str(default_start),
-                    ): str,
-                    vol.Required(
-                        CONF_RECALC_END_DATE,
-                        default=str(today),
-                    ): str,
-                }
-            ),
-            errors=errors,
-        )
-
-
-def _cost_mode_label(mode: str) -> str:
-    """Return a human-readable label for a cost mode constant."""
-    if mode in TIERED_RATE_REGISTRY:
-        return TIERED_RATE_REGISTRY[mode].name
-    return {
-        COST_MODE_NONE: "None",
-        COST_MODE_FIXED: "Fixed Rate",
-    }.get(mode, mode)

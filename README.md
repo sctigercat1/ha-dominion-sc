@@ -9,13 +9,11 @@ A Home Assistant custom integration for Dominion Energy South Carolina customers
 ## Features
 
 - **Hourly Interval Energy Usage Data**: Track your energy consumption with hourly granularity
+- **Hourly Dominion-Reported Cost**: Cost is retrieved directly from Dominion Energy's own reported figures at hourly granularity for your current billing cycle, rather than estimated from a published rate schedule
+- **Automatic Correction Handling**: If Dominion revises a previously-reported hour's consumption or cost (which can happen a day or two after it was first reported), the corrected value is detected on the next poll and the stored statistic is updated to match
 - **Billing Information**: Monitor current billing cycle costs and forecasts
 - **Energy Dashboard Compatibility**: Seamlessly integrate with Home Assistant's Energy Dashboard
 - **Automatic Updates**: Data refreshes every 12 hours
-- **Cost Estimation Options**: 
-  - Fixed rate pricing
-  - South Carolina Rate Schedule 8 (General Service)
-  - South Carolina Rate Schedule 6 (Energy Saver/Conservation)
 - **Multiple Energy Sources**: Support for both electric and gas services at the same service address
 
 ## Installation
@@ -49,15 +47,12 @@ A Home Assistant custom integration for Dominion Energy South Carolina customers
    - **Password**: Your Dominion Energy SC online account password
 5. Complete two-factor authentication when prompted
    - **Recommended**: Use SMS-based verification for better reliability
-6. Select your historical data backfill preferences:
+   - If your login has more than one open account, choose the one to use when asked
+6. Select your historical data backfill preference:
    - **Backfill extra consumption data**: Load up to 365 days of historical electric and gas consumption data (default: off, backfills only the current billing cycle)
-   - **Backfill extra cost data**: Calculate estimated electric cost for the extended range, limited to the effective date of the chosen rate schedule (default: off; requires consumption backfill to be enabled)
-7. Select your cost tracking preferences:
-   - **None**: No cost calculation
-   - **Rate Schedule 8**: General Residential Service rate
-   - **Rate Schedule 6**: Energy Saver/Conservation rate
-   - **Fixed Rate**: Enter a custom $/kWh rate (default: $0.14164/kWh)
-8. Click **Submit**
+7. Click **Submit**
+
+Cost is not configurable — it is always retrieved directly from Dominion Energy's own reported figures for your current billing cycle (see [Cost Data](#cost-data) below), so there is no cost mode or rate to select during setup.
 
 ### Configuration Parameters
 
@@ -65,14 +60,23 @@ A Home Assistant custom integration for Dominion Energy South Carolina customers
 |-----------|-------------|----------|---------|
 | Username | Dominion Energy SC account username | Yes | - |
 | Password | Dominion Energy SC account password | Yes | - |
-| Extended Backfill | Load up to 365 days of consumption data | No | Off |
-| Extended Cost Backfill | Calculate cost for the extended range | No | Off |
-| Cost Mode | Cost calculation method | No | Rate 8 |
-| Fixed Rate | Custom rate in $/kWh (only when Cost Mode is Fixed) | No | 0.14164 |
+| Extended Backfill | Load up to 365 days of historical consumption data | No | Off |
 
-### Changing Cost Settings
+### Cost Data
 
-After initial setup, the cost calculation method can be changed at any time through **Settings** → **Devices & Services** → **Dominion Energy SC** → **Configure**. When changing cost modes, you will be given the option to recalculate historic cost records using the new method over a date range you specify, up to the effective date of your rate schedule.
+Cost is pulled directly from Dominion Energy's own reported per-interval cost figures (the same numbers Dominion's own usage charts show), rather than calculated from a published rate schedule. This means cost automatically reflects whatever tariff, riders, and fixed charges actually apply to your account, without this integration needing to know or track them.
+
+The trade-off is availability: Dominion only exposes this data at hourly granularity for your **current, still-open billing cycle**. It is not available for prior (closed) billing cycles, so:
+
+- Cost statistics are only ever fetched and inserted for the current billing cycle, regardless of whether extended consumption backfill is enabled.
+- There is no option to backfill cost for past billing cycles.
+- The options flow has no cost-related settings to change after setup.
+
+### Correction Handling
+
+Dominion sometimes revises a previously-reported hour's consumption or cost a day or two after it was first reported (for example, a meter-read correction). On every poll, this integration re-checks the last several days of data (not just newly-missing hours) and compares the freshly-fetched values against what's already stored. If a previously-recorded hour's value has changed, the corrected value — and every subsequent hour's cumulative sum in that statistic series — is rewritten to stay consistent. Unchanged hours are left untouched, so this is a no-op on most polls.
+
+This only covers the recent lookback window (a few days); a correction to older, already-finalized data will not be picked up automatically.
 
 ## Removal
 
@@ -112,8 +116,9 @@ The integration provides three statistics for the Energy Dashboard:
 | Statistic | Description | Unit |
 |-----------|-------------|------|
 | `dominionsc:<your_service_address>_electric_energy_consumption` | Hourly electric consumption | Wh |
-| `dominionsc:<your_service_address>_electric_energy_cost` | Hourly electric cost | USD |
+| `dominionsc:<your_service_address>_electric_energy_cost` | Hourly electric cost (Dominion-reported, current billing cycle) | USD |
 | `dominionsc:<your_service_address>_gas_energy_consumption` | Hourly gas consumption | ft³ |
+| `dominionsc:<your_service_address>_gas_energy_cost` | Hourly gas cost (Dominion-reported, current billing cycle) | USD |
 
 **To add statistics to the Energy Dashboard:**
 
@@ -162,17 +167,17 @@ If you receive authentication errors:
 
 ## Known Limitations
 
-- **Data Delay**: Energy usage data is reported by Dominion Energy SC with a 24-48 hour delay. Real-time monitoring is not available. The API is polled every 12 hours for new energy data
-- **Single Service Address**: Currently supports only one service address per Dominion Energy SC account. Support for multiple service addresses may be included in a future release
-- **No Time-of-Use Data**: Time-of-use pricing breakdowns or any other rate not discussed above are not available
+- **Data Delay**: Energy usage data is reported by Dominion Energy SC with a 24-48 hour delay, and Dominion occasionally revises recently-reported values afterward. Real-time monitoring is not available. The API is polled every 12 hours, and the last several days are re-checked on each poll to catch late-arriving data and corrections (see [Correction Handling](#correction-handling))
+- **Older Gas History Is 1000x Too Large**: Versions before this fix recorded gas consumption 1000 times too large (for example 14,000 ft³ where Dominion reports 14 ft³). Gas data recorded from the first update after upgrading is correct, and the last few days are re-checked and corrected on that update. Earlier history is not rewritten, so the Energy Dashboard shows an abrupt drop in gas usage where the corrected data begins. Electric is not affected
+- **One Account per Login**: Only one account (service address) per Dominion Energy SC login is tracked. Closed accounts, and accounts on their final bill (for example, your old account after moving), are ignored. A single open account is used automatically; if several are open, setup asks which one to use. To switch accounts later, remove and re-add the integration. A login with no open account shows an error on the integration card
+- **No Time-of-Use Data**: Time-of-use pricing breakdowns are not available
 - **No Solar/Grid Export**: Energy provided back to the grid from sources like solar panels is not yet supported
-- **Cost Estimates**: Calculations are estimates based on selected rate schedule; actual bills may vary (in particular, optional historic cost calculation will likely be less accurate due to need of estimating prior billing cycles)
+- **Cost Limited to Current Billing Cycle**: Because cost is retrieved directly from Dominion rather than calculated locally, it is only available for the current, still-open billing cycle. Cost statistics for prior billing cycles are not backfilled, and there is no local rate-schedule fallback if Dominion's cost data is temporarily unavailable
 - **TFA Required**: The account must have TFA activated; flows are not supported for accounts without TFA
 
 ## Support
 
 - [Open an issue](https://github.com/sctigercat1/ha-dominion-sc/issues)
-- [dominion-sc-power library](https://github.com/sctigercat1/dominion-sc-power)
 
 ## Contributing
 

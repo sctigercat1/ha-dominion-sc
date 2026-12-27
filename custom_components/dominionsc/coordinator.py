@@ -1,12 +1,11 @@
 """Coordinator to handle dominionsc connections."""
 
-import asyncio
-import calendar
+from __future__ import annotations
+
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from string import Template
-from typing import Any
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import (
@@ -28,29 +27,28 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter, VolumeConverter
 
-from dominionsc import (
+from .api import (
+    AccountChoice,
+    ApiException,
+    CannotConnect,
+    CostRead,
     DominionSC,
     Forecast,
+    InvalidAuth,
+    MfaChallenge,
+    UnsupportedAccounts,
     create_cookie_jar,
 )
-from dominionsc.exceptions import ApiException, CannotConnect, InvalidAuth, MfaChallenge
-
 from .const import (
-    CONF_COST_MODE,
+    CONF_ACCOUNT,
     CONF_EXTENDED_BACKFILL,
-    CONF_EXTENDED_COST_BACKFILL,
-    CONF_FIXED_RATE,
     CONF_LOGIN_DATA,
-    COST_MODE_FIXED,
-    COST_MODE_NONE,
-    COST_MODE_RATE_8,
-    DEFAULT_FIXED_RATE,
+    COST_REQUEST_DELAY_SECONDS,
     DOMAIN,
     EXTENDED_BACKFILL_DAYS,
     LOOKBACK_DAYS,
     clean_service_addr,
 )
-from .rates import TIERED_RATE_REGISTRY, RateSchedule, calculate_sc_rate_interval_cost
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,7 +61,7 @@ class DominionSCStatisticMetadata:
 
     account: str
     consumption_id: str
-    cost_id: str | None
+    cost_id: str
     name_prefix: Template
     unit_class: str
     unit: str
@@ -87,6 +85,25 @@ class DominionSCData:
     last_updated: datetime
 
 
+@dataclass
+class RecordedState:
+    """
+    Snapshot of what's already stored for a lookback window.
+
+    Bundles everything ``_process_and_insert_statistics`` needs to detect
+    and splice in Dominion corrections for an incremental update. Always
+    ``None`` as a whole during backfill (there's nothing recorded yet to
+    compare against or correct); always fully populated together during an
+    incremental update, since these values only make sense as a set.
+    """
+
+    hours: set[datetime]
+    consumption_by_hour: dict[datetime, float]
+    cost_by_hour: dict[datetime, float]
+    consumption_baseline_sum: float
+    cost_baseline_sum: float
+
+
 # ---------------------------------------------------------------------------
 # Module-level helpers
 # ---------------------------------------------------------------------------
@@ -95,168 +112,38 @@ class DominionSCData:
 def _build_statistic_ids(
     service_addr_account_no: str,
     account: str,
-) -> tuple[str, str | None, Template]:
+) -> tuple[str, str, Template]:
     """
     Construct the statistic IDs and name prefix for a given account.
 
     Returns:
         (consumption_statistic_id, cost_statistic_id, name_prefix)
-        ``cost_statistic_id`` is ``None`` for non-ELECTRIC accounts.
+
+    Cost is tracked for every account type (ELECTRIC and GAS) now that it
+    is sourced directly from Dominion's own reported numbers rather than
+    self-calculated from a tariff that only applied to electric usage.
 
     """
     clean_addr = clean_service_addr(service_addr_account_no)
     id_prefix = (f"{clean_addr}_{account}").lower().replace("-", "_")
     consumption_id = f"{DOMAIN}:{id_prefix}_energy_consumption"
-    cost_id = f"{DOMAIN}:{id_prefix}_energy_cost" if account == "ELECTRIC" else None
+    cost_id = f"{DOMAIN}:{id_prefix}_energy_cost"
     name_prefix = Template(f"{account.title()} $stat_type {service_addr_account_no}")
     return consumption_id, cost_id, name_prefix
 
 
-def _resolve_cost_config(
-    options: dict[str, Any],
-) -> tuple[str, float, RateSchedule | None]:
-    """Return (cost_mode, fixed_rate, rate_schedule) with consistent defaults."""
-    cost_mode = options.get(CONF_COST_MODE, COST_MODE_RATE_8)
-    fixed_rate: float = options.get(CONF_FIXED_RATE, DEFAULT_FIXED_RATE)
-    rate_schedule: RateSchedule | None = TIERED_RATE_REGISTRY.get(cost_mode)
-    return cost_mode, fixed_rate, rate_schedule
+# Tolerance for comparing a freshly-fetched hourly value against what's
+# already stored. Dominion's figures can carry harmless floating-point
+# noise (e.g. unit conversion) between fetches even when nothing actually
+# changed; anything at or below this is not treated as a correction.
+_VALUE_MATCH_TOLERANCE = 1e-6
 
 
-def _calculate_cost_for_wh(
-    interval_wh: float,
-    interval_dt: datetime,
-    cumulative_wh_before: float,
-    cost_mode: str,
-    fixed_rate: float,
-    rate_schedule: RateSchedule | None,
-) -> float:
-    """
-    Calculate the cost for a single Wh interval under the given cost mode.
-
-    Args:
-        interval_wh:          Wh consumed in this interval.
-        interval_dt:          Timestamp of the interval (used for season).
-        cumulative_wh_before: Total Wh consumed before this interval in the
-                              billing period (used for tier boundary tracking).
-        cost_mode:            One of the COST_MODE_* constants.
-        fixed_rate:           $/kWh fixed rate (only used when cost_mode is FIXED).
-        rate_schedule:        RateSchedule instance (only used for tiered modes).
-                              Pass ``None`` to produce 0.0 cost (e.g. outside the
-                              billing period for tiered rates).
-
-    Returns:
-        Cost in dollars for this interval.
-
-    """
-    if cost_mode == COST_MODE_NONE:
-        return 0.0
-    if cost_mode == COST_MODE_FIXED:
-        return interval_wh * (fixed_rate / 1000)
-    if rate_schedule is not None:
-        # Skip intervals that predate the rate schedule's effective date
-        # so extended backfills don't apply current rates to old data.
-        if interval_dt.date() < rate_schedule.effective_date:
-            return 0.0
-        return calculate_sc_rate_interval_cost(
-            interval_wh,
-            interval_dt,
-            cumulative_wh_before,
-            rate_schedule,
-        )
-    return 0.0
-
-
-def _billing_cycle_get_gap(d: date) -> int:
-    """Return billing cycle gap for provided start date."""
-    gaps = {
-        1: 30,
-        2: 31,
-        3: 30,
-        5: 30,
-        7: 30,
-        8: 31,
-        9: 31,
-        10: 30,
-        11: 31,
-        12: 30,
-    }
-    m = d.month
-    if m in gaps:
-        return gaps[m]
-    near_leap = calendar.isleap(d.year) or calendar.isleap(d.year + 1)
-    if m == 4:
-        return 31 if near_leap else 30
-    if m == 6:
-        return 30 if near_leap else 31
-    return 30
-
-
-def _estimate_billing_cycles(
-    anchor_start: date,
-    anchor_end: date,
-    earliest: date,
-    latest: date | None = None,
-) -> list[tuple[date, date]]:
-    """
-    Estimate billing cycle intervals given one known (current) billing cycle.
-    NOTE: this is a temporary algorithm.
-
-    Args:
-        anchor_start: Start date of the known (current) billing cycle.
-        anchor_end:   End date of the known (current) billing cycle.
-        earliest:     Generate cycles back to (at least) this date.
-        latest:       If provided, generate cycles forward to (at least)
-                      this date.  This handles the case where the forecast
-                      billing cycle hasn't been updated yet and today is
-                      past the anchor end date.
-
-    Returns:
-        List of (start_date, end_date) tuples, ordered oldest-first.
-
-    """
-    # --- walk backward from the anchor to *earliest* ---
-    starts: list[date] = [anchor_start]
-    cur = anchor_start
-    while cur > earliest:
-        prev_month = cur.month - 1 or 12
-        prev_year = cur.year - (1 if cur.month == 1 else 0)
-        cur -= timedelta(days=_billing_cycle_get_gap(date(prev_year, prev_month, 1)))
-        starts.append(cur)
-    starts.reverse()
-
-    # --- build (start, end) pairs; end = next_start - 1 ---
-    cycles = [
-        (starts[i], starts[i + 1] - timedelta(days=1)) for i in range(len(starts) - 1)
-    ]
-    cycles.append((anchor_start, anchor_end))
-
-    # --- walk forward past the anchor if *latest* is beyond the anchor end ---
-    if latest is not None and latest > anchor_end:
-        _LOGGER.debug(
-            "Forecast billing cycle (%s - %s) is stale; projecting forward to cover %s",
-            anchor_start,
-            anchor_end,
-            latest,
-        )
-        cur = anchor_end + timedelta(days=1)  # next cycle starts day after anchor ends
-        while cur <= latest:
-            gap = _billing_cycle_get_gap(cur)
-            cycle_end = cur + timedelta(days=gap - 1)
-            cycles.append((cur, cycle_end))
-            cur = cycle_end + timedelta(days=1)
-
-    return cycles
-
-
-def _find_billing_cycle_for_date(
-    target: date,
-    billing_cycles: list[tuple[date, date]],
-) -> tuple[date, date] | None:
-    """Return the billing cycle that contains *target*, or ``None``."""
-    for start, end in billing_cycles:
-        if start <= target <= end:
-            return (start, end)
-    return None
+def _values_match(a: float, b: float | None) -> bool:
+    """Return True if two hourly values are the same within tolerance."""
+    if b is None:
+        return False
+    return abs(a - b) <= _VALUE_MATCH_TOLERANCE
 
 
 class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
@@ -284,13 +171,14 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             config_entry.data[CONF_USERNAME],
             config_entry.data[CONF_PASSWORD],
             config_entry.data.get(CONF_LOGIN_DATA),
+            AccountChoice.from_dict(config_entry.data.get(CONF_ACCOUNT)),
         )
         # Track if backfill has been initiated to prevent race condition
         # where recorder hasn't committed stats yet and backfill runs again
         self._backfill_initiated: dict[str, bool] = {}
-        # Lock held during historic cost recalculation so the options flow
-        # can detect that a recalculation is still running and block a second one.
-        self.recalculation_lock = asyncio.Lock()
+        # Track which accounts have already had the Dominion-reported-cost
+        # migration applied this run, so we don't re-check on every poll.
+        self._cost_migration_checked: dict[str, bool] = {}
 
         @callback
         def _dummy_listener() -> None:
@@ -316,6 +204,13 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         except (InvalidAuth, MfaChallenge) as err:
             _LOGGER.error("Error during login: %s", err)
             raise ConfigEntryAuthFailed from err
+        except UnsupportedAccounts as err:
+            # The credentials are fine, so this must not start a reauth flow
+            # (re-entering them can never fix it). UpdateFailed keeps the
+            # message visible on the integration card and recovers on its own
+            # once the account situation at Dominion changes.
+            _LOGGER.error("Error during login: %s", err)
+            raise UpdateFailed(str(err)) from err
         except CannotConnect as err:
             _LOGGER.error("Error during login: %s", err)
             raise UpdateFailed from err
@@ -368,13 +263,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         operation_type: str,
         final_sum: float,
     ) -> None:
-        """
-        Build cost ``StatisticMetaData`` and push rows to the recorder.
-
-        Shared by ``_process_and_insert_statistics`` and
-        ``_async_recalculate_historic_costs_locked``, which previously duplicated
-        this block verbatim.
-        """
+        """Build cost ``StatisticMetaData`` and push rows to the recorder."""
         cost_metadata = StatisticMetaData(
             mean_type=StatisticMeanType.NONE,
             has_sum=True,
@@ -382,7 +271,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             source=DOMAIN,
             statistic_id=cost_statistic_id,
             unit_class=None,
-            unit_of_measurement=None,
+            unit_of_measurement="USD",
         )
         _LOGGER.info(
             "Adding %d hourly cost statistics for %s (%s, sum=%.4f)",
@@ -406,11 +295,6 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 _build_statistic_ids(service_addr_account_no, account)
             )
 
-            # Only track cost for electric accounts when a cost mode is active.
-            cost_mode, _, _ = _resolve_cost_config(self.config_entry.options)
-            if account != "ELECTRIC" or cost_mode == COST_MODE_NONE:
-                cost_statistic_id = None
-
             _LOGGER.debug("Updating Statistics for %s", consumption_statistic_id)
 
             consumption_unit_class = (
@@ -424,6 +308,16 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 else UnitOfVolume.CUBIC_FEET
             )
 
+            # Placeholder hook (currently a no-op): pre-existing cost
+            # statistics from older versions that self-calculated cost via a
+            # rate schedule are left untouched. All newly written cost
+            # statistics use Dominion-reported cost going forward.
+            if not self._cost_migration_checked.get(account, False):
+                await self._migrate_cost_statistics_if_needed(
+                    account, cost_statistic_id, name_prefix, forecast
+                )
+                self._cost_migration_checked[account] = True
+
             # Check if we have existing statistics
             last_stat = await get_instance(self.hass).async_add_executor_job(
                 get_last_statistics,
@@ -436,12 +330,9 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
 
             consumption_exists = bool(last_stat.get(consumption_statistic_id))
 
-            # Also check for cost statistics (for electric accounts)
-            last_cost_stat = {}
-            if cost_statistic_id:
-                last_cost_stat = await get_instance(self.hass).async_add_executor_job(
-                    get_last_statistics, self.hass, 1, cost_statistic_id, True, {"sum"}
-                )
+            last_cost_stat = await get_instance(self.hass).async_add_executor_job(
+                get_last_statistics, self.hass, 1, cost_statistic_id, True, {"sum"}
+            )
 
             if not consumption_exists:
                 # No statistics - perform initial backfill
@@ -494,11 +385,116 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
 
         return last_changed_per_account
 
+    async def _migrate_cost_statistics_if_needed(
+        self,
+        account: str,
+        cost_statistic_id: str,
+        name_prefix: Template,
+        forecast: Forecast | None,
+    ) -> None:
+        """
+        No-op placeholder for existing users' pre-existing cost statistics.
+
+        Old (estimated) cost statistics from prior versions of this
+        integration are left exactly as they are. No historical rewrite or
+        splicing is performed. Going forward, all newly written cost
+        statistics (both backfill and incremental update) use
+        Dominion-reported cost via ``DominionSC.async_get_cost_reads``
+        instead of the removed rate-schedule/fixed-rate calculation.
+        """
+        return
+
+    @staticmethod
+    def _bucket_cost_reads(cost_reads: list[CostRead]) -> dict[datetime, float]:
+        """Aggregate CostRead intervals into hourly buckets."""
+        hourly_cost: dict[datetime, float] = {}
+        for read in cost_reads:
+            hour_start = read.start_time.replace(minute=0, second=0, microsecond=0)
+            hourly_cost[hour_start] = hourly_cost.get(hour_start, 0.0) + read.cost
+        return hourly_cost
+
+    async def _fetch_recorded_state(
+        self,
+        metadata: DominionSCStatisticMetadata,
+        window_start_dt: datetime,
+        window_end_dt: datetime,
+    ) -> RecordedState:
+        """
+        Read back what's currently stored for a lookback window.
+
+        Fetches, for both consumption and (if applicable) cost:
+          - every hour already recorded within ``window_start_dt``..
+            ``window_end_dt``, and its value, so freshly-fetched Dominion
+            data can be compared against it to detect corrections
+          - the cumulative sum immediately *before* the window starts, so a
+            correction partway through the window can have every
+            subsequent sum recomputed correctly
+
+        This is read-only and has no side effects; it's the counterpart to
+        ``_build_corrected_statistic_rows``, which consumes its output.
+        """
+
+        async def _hourly_values(statistic_id: str) -> dict[datetime, float]:
+            rows: list[dict] = (
+                await get_instance(self.hass).async_add_executor_job(
+                    statistics_during_period,
+                    self.hass,
+                    window_start_dt,
+                    window_end_dt,
+                    {statistic_id},
+                    "hour",
+                    None,
+                    {"start", "state"},
+                )
+            ).get(statistic_id, [])
+            values: dict[datetime, float] = {}
+            for row in rows:
+                ts = row["start"]
+                hour_dt = (
+                    datetime.fromtimestamp(ts, tz=dt_util.UTC)
+                    if isinstance(ts, (int, float))
+                    else ts
+                )
+                values[hour_dt] = float(row.get("state") or 0.0)
+            return values
+
+        async def _baseline_sum(statistic_id: str) -> float:
+            rows: list[dict] = (
+                await get_instance(self.hass).async_add_executor_job(
+                    statistics_during_period,
+                    self.hass,
+                    datetime.min.replace(tzinfo=dt_util.UTC),
+                    window_start_dt,
+                    {statistic_id},
+                    "hour",
+                    None,
+                    {"start", "sum"},
+                )
+            ).get(statistic_id, [])
+            return float(rows[-1].get("sum") or 0.0) if rows else 0.0
+
+        consumption_by_hour = await _hourly_values(metadata.consumption_id)
+        consumption_baseline_sum = await _baseline_sum(metadata.consumption_id)
+
+        cost_by_hour: dict[datetime, float] = {}
+        cost_baseline_sum = 0.0
+        if metadata.cost_id:
+            cost_by_hour = await _hourly_values(metadata.cost_id)
+            cost_baseline_sum = await _baseline_sum(metadata.cost_id)
+
+        return RecordedState(
+            hours=set(consumption_by_hour),
+            consumption_by_hour=consumption_by_hour,
+            cost_by_hour=cost_by_hour,
+            consumption_baseline_sum=consumption_baseline_sum,
+            cost_baseline_sum=cost_baseline_sum,
+        )
+
     async def _backfill_statistics(
         self,
         metadata: DominionSCStatisticMetadata,
         last_changed_per_account: dict[str, datetime],
-        forecast: Forecast | None,
+        forecast: Forecast,
     ) -> None:
         """Backfill historical statistics for initial setup."""
         today = date.today()
@@ -506,33 +502,28 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         data_date = today - timedelta(days=1)  # Yesterday
 
         extended = self.config_entry.options.get(CONF_EXTENDED_BACKFILL, False)
-        extended_cost = self.config_entry.options.get(
-            CONF_EXTENDED_COST_BACKFILL, False
-        )
 
         if extended:
             start_date = today - timedelta(days=EXTENDED_BACKFILL_DAYS)
         else:
             start_date = billing_cycle_start
 
-        # When consumption is extended but cost is not, limit cost to the
-        # current billing cycle.  When both are extended (or neither is),
-        # cost_start_date is None which means no additional restriction.
-        cost_start_date: date | None = None
-        if extended and not extended_cost:
-            cost_start_date = billing_cycle_start
+        # Cost is Dominion-reported and is only ever fetched for the current
+        # (still-open) billing cycle, regardless of how far back consumption
+        # is backfilled -- Dominion does not expose accurate hourly cost for
+        # closed billing cycles the way it does for the current one.
+        cost_start_date = billing_cycle_start
 
         _LOGGER.debug(
             "Backfilling statistics from %s to %s "
-            "(extended=%s, extended_cost=%s, billing_cycle_start=%s)",
+            "(extended=%s, billing_cycle_start=%s, cost_start_date=%s)",
             start_date,
             data_date,
             extended,
-            extended_cost,
             billing_cycle_start,
+            cost_start_date,
         )
 
-        # Call the common processing function with initial values
         await self._process_and_insert_statistics(
             metadata=metadata,
             start_date=start_date,
@@ -551,11 +542,10 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         last_stat: dict,
         last_cost_stat: dict,
         last_changed_per_account: dict[str, datetime],
-        forecast: Forecast | None,
+        forecast: Forecast,
     ) -> None:
         """Update statistics with new data since last recorded statistic."""
         try:
-            # Get the last recorded statistic time and sum
             last_stat_data = last_stat[metadata.consumption_id][0]
             last_stat_start = last_stat_data["start"]
             consumption_sum = float(last_stat_data.get("sum") or 0)
@@ -568,13 +558,11 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 consumption_sum,
             )
 
-            # Convert to datetime for comparison
             if isinstance(last_stat_start, (int, float)):
                 last_stat_dt = datetime.fromtimestamp(last_stat_start, tz=dt_util.UTC)
             else:
                 last_stat_dt = last_stat_start
 
-            # Convert to local timezone for date comparison
             local_tz = dt_util.get_default_time_zone()
             last_stat_local = last_stat_dt.astimezone(local_tz)
             last_stat_date = last_stat_local.date()
@@ -588,7 +576,6 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             )
             return
 
-        # Get the last cost sum (default to 0 if cost stats don't exist yet)
         cost_sum = 0.0
         if metadata.cost_id:
             try:
@@ -601,11 +588,8 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                     err,
                 )
 
-        # Determine the date range to fetch
         today = date.today()
-        data_date = today - timedelta(
-            days=1
-        )  # Yesterday is the most recent complete day
+        data_date = today - timedelta(days=1)  # Yesterday is the most recent complete day
 
         _LOGGER.debug(
             "Date comparison: last_stat_date=%s, data_date=%s",
@@ -613,14 +597,10 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             data_date,
         )
 
-        # ── Determine the lookback window for gap detection ──────────────
-        # Look back LOOKBACK_DAYS from yesterday to catch late-arriving data
-        # from the API (e.g. a day that was skipped and reported later).
+        # Look back LOOKBACK_DAYS from yesterday to catch late-arriving data.
         oldest_available = forecast.start_date
         lookback_date = max(data_date - timedelta(days=LOOKBACK_DAYS), oldest_available)
 
-        # The fetch window covers whichever is earlier: the day after the
-        # last stat (for new data) or the lookback date (for gap filling).
         start_date = min(last_stat_date + timedelta(days=1), lookback_date)
         if start_date < oldest_available:
             _LOGGER.warning(
@@ -631,9 +611,6 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             )
             start_date = oldest_available
 
-        # ── Query recorder for existing statistics in the window ─────────
-        # We need this both to detect gaps and to pass to the processing
-        # function so it can skip already-recorded hours.
         tz = await dt_util.async_get_time_zone(self.api.get_timezone())
         lookback_start_dt = datetime.combine(start_date, datetime.min.time()).replace(
             tzinfo=tz
@@ -642,54 +619,22 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             data_date + timedelta(days=1), datetime.min.time()
         ).replace(tzinfo=tz)
 
-        existing_rows: list[dict] = (
-            await get_instance(self.hass).async_add_executor_job(
-                statistics_during_period,
-                self.hass,
-                lookback_start_dt,
-                lookback_end_dt,
-                {metadata.consumption_id},
-                "hour",
-                None,
-                {"start"},
-            )
-        ).get(metadata.consumption_id, [])
+        recorded = await self._fetch_recorded_state(
+            metadata, lookback_start_dt, lookback_end_dt
+        )
 
-        existing_hours: set[datetime] = set()
-        for row in existing_rows:
-            ts = row["start"]
-            if isinstance(ts, (int, float)):
-                existing_hours.add(datetime.fromtimestamp(ts, tz=dt_util.UTC))
-            else:
-                existing_hours.add(ts)
-
-        # ── Check whether there is anything to fetch ─────────────────────
-        # Build the set of dates we expect to have data for in the window.
         expected_dates: set[date] = set()
         d = start_date
         while d <= data_date:
             expected_dates.add(d)
             d += timedelta(days=1)
 
-        # Dates already fully covered in the recorder (at least 1 hour present).
         covered_dates: set[date] = set()
-        for h in existing_hours:
+        for h in recorded.hours:
             local_h = h.astimezone(tz) if tz else h
             covered_dates.add(local_h.date())
 
         missing_dates = expected_dates - covered_dates
-        has_new_days = last_stat_date < data_date
-
-        if not has_new_days and not missing_dates:
-            _LOGGER.debug(
-                "Statistics up to date and no gaps found in lookback window "
-                "(%s to %s, %d hours recorded)",
-                start_date,
-                data_date,
-                len(existing_hours),
-            )
-            last_changed_per_account[metadata.account] = last_stat_dt
-            return
 
         if missing_dates:
             _LOGGER.info(
@@ -698,21 +643,25 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 sorted(missing_dates),
             )
 
-        _LOGGER.info(
-            "Fetching statistics update from %s to %s "
+        # Cost (Dominion-reported) is only fetched within the current
+        # billing cycle; older gap-fill dates before the cycle start won't
+        # get cost re-fetched (Dominion doesn't expose it for closed
+        # cycles), but consumption gap-fill is unaffected.
+        cost_start_date = max(start_date, forecast.start_date)
+
+        _LOGGER.debug(
+            "Checking for statistics updates/corrections from %s to %s "
             "(lookback=%d days, existing_hours=%d, missing_dates=%d, "
             "consumption_sum=%.3f%s)",
             start_date,
             data_date,
             (data_date - start_date).days,
-            len(existing_hours),
+            len(recorded.hours),
             len(missing_dates),
             consumption_sum,
             f", cost_sum={cost_sum:.3f}" if metadata.cost_id else "",
         )
 
-        # Call the common processing function, passing existing hours
-        # so it can skip already-recorded intervals.
         await self._process_and_insert_statistics(
             metadata=metadata,
             start_date=start_date,
@@ -722,106 +671,9 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             last_stat_dt=last_stat_dt,
             last_changed_per_account=last_changed_per_account,
             forecast=forecast,
-            existing_hours=existing_hours,
+            cost_start_date=cost_start_date,
+            recorded=recorded,
         )
-
-    def _aggregate_hourly_data(
-        self,
-        usage_reads: list,
-        metadata: DominionSCStatisticMetadata,
-        forecast: Forecast | None,
-        start_date: date,
-        is_electric: bool,
-        cost_start_date: date | None = None,
-        existing_hours: set[datetime] | None = None,
-    ) -> tuple[dict[datetime, float], dict[datetime, float]]:
-        """
-        Aggregate usage-read intervals into hourly consumption and cost buckets.
-
-        Handles billing-cycle boundary resets for tiered rates, skips hours
-        already present in ``existing_hours``, and respects
-        ``cost_start_date`` for extended-backfill scenarios.
-
-        Returns:
-            (hourly_consumption, hourly_cost) dictionaries keyed by hour start.
-
-        """
-        cost_mode_here, fixed_rate_here, rate_schedule_here = _resolve_cost_config(
-            self.config_entry.options
-        )
-        is_tiered_rate = cost_mode_here in TIERED_RATE_REGISTRY
-        cumulative_wh = 0.0
-
-        billing_cycles: list[tuple[date, date]] = []
-        if is_tiered_rate:
-            today = date.today()
-            billing_cycles = _estimate_billing_cycles(
-                anchor_start=forecast.start_date,
-                anchor_end=forecast.end_date,
-                earliest=start_date,
-                latest=today,
-            )
-            _LOGGER.debug(
-                "Estimated %d billing cycles from %s to %s for tier tracking",
-                len(billing_cycles),
-                billing_cycles[0][0] if billing_cycles else "?",
-                billing_cycles[-1][1] if billing_cycles else "?",
-            )
-
-        current_cycle: tuple[date, date] | None = None
-        hourly_consumption: dict[datetime, float] = {}
-        hourly_cost: dict[datetime, float] = {}
-
-        for usage_read in sorted(usage_reads, key=lambda i: i.start_time):
-            interval_date = usage_read.start_time.date()
-            hour_start = usage_read.start_time.replace(
-                minute=0, second=0, microsecond=0
-            )
-
-            # For tiered rates, always track billing cycle boundaries
-            # even for already-recorded hours so cumulative_wh is correct.
-            if is_electric and metadata.cost_id:
-                if is_tiered_rate and billing_cycles:
-                    row_cycle = _find_billing_cycle_for_date(
-                        interval_date, billing_cycles
-                    )
-                    if row_cycle != current_cycle:
-                        current_cycle = row_cycle
-                        cumulative_wh = 0.0
-
-            # Skip hours that already have recorded statistics — we still
-            # need to accumulate cumulative_wh above so tier boundaries
-            # stay correct, but we don't re-emit these hours.
-            if existing_hours and hour_start in existing_hours:
-                cumulative_wh += usage_read.consumption
-                continue
-
-            if hour_start not in hourly_consumption:
-                hourly_consumption[hour_start] = 0.0
-            hourly_consumption[hour_start] += usage_read.consumption
-
-            # Calculate cost for electric accounts with cost tracking
-            if is_electric and metadata.cost_id:
-                # Skip cost for intervals before cost_start_date when set
-                # (e.g. extended consumption backfill without extended cost)
-                if cost_start_date is not None and interval_date < cost_start_date:
-                    cumulative_wh += usage_read.consumption
-                    continue
-
-                if hour_start not in hourly_cost:
-                    hourly_cost[hour_start] = 0.0
-
-                hourly_cost[hour_start] += _calculate_cost_for_wh(
-                    usage_read.consumption,
-                    usage_read.start_time,
-                    cumulative_wh,
-                    cost_mode_here,
-                    fixed_rate_here,
-                    rate_schedule_here,
-                )
-                cumulative_wh += usage_read.consumption
-
-        return hourly_consumption, hourly_cost
 
     async def _process_and_insert_statistics(
         self,
@@ -832,24 +684,59 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         cost_sum: float,
         last_stat_dt: datetime | None,
         last_changed_per_account: dict[str, datetime],
-        forecast: Forecast | None,
+        forecast: Forecast,
         cost_start_date: date | None = None,
-        existing_hours: set[datetime] | None = None,
+        recorded: RecordedState | None = None,
     ) -> None:
         """
-        Process usage data and insert statistics.
-        Common logic for backfill and updates.
+        Process usage data and insert statistics. Common logic for backfill and updates.
 
-        When ``existing_hours`` is provided (incremental updates with lookback),
-        intervals whose hour bucket is already in the recorder are skipped so
-        that only newly-available data (gap fills) is inserted.
+        Consumption is fetched from the interval-read endpoint as before.
+        Cost is fetched separately, directly from Dominion's own reported
+        per-interval cost (``DominionSC.async_get_cost_reads``), scoped to
+        ``cost_start_date``..``data_date`` (never earlier than the current
+        billing cycle start). This applies to both ELECTRIC and GAS
+        accounts.
+
+        During backfill (``recorded`` is None), every fetched hour is simply
+        appended.
+
+        Dominion releases data in complete day-chunks and does not report
+        partial days or omit individual hours within a reported day. A day
+        that Dominion has not yet reported simply produces no interval rows
+        at all from the API for that date -- it never reaches
+        ``hourly_consumption``/``hourly_cost`` in the first place, so there
+        is nothing to distinguish from a legitimate zero. A day or hour
+        that *is* reported with a true value of zero (e.g. no gas usage on
+        a day nobody was home) is written faithfully as zero; this
+        integration does not attempt to guess whether a reported zero
+        "really" means zero or means "not available yet", since Dominion's
+        own release pattern already makes that distinction for us.
+
+        During incremental updates, Dominion sometimes revises a day's
+        consumption/cost a day or two after it was first reported (e.g. a
+        meter read correction). To catch this, every hour in the lookback
+        window is re-fetched and compared against what's already stored
+        (``recorded.consumption_by_hour``/``recorded.cost_by_hour``), not
+        just hours that are missing. Home Assistant's external statistics
+        API upserts on ``(statistic_id, start)``, so re-sending a
+        previously-recorded hour with a corrected ``state``/``sum``
+        overwrites it in place rather than duplicating it. Because the
+        ``sum`` column is cumulative, changing one hour's value requires
+        recomputing every subsequent hour's sum too -- this is done by
+        rebuilding the whole window from ``recorded.consumption_baseline_sum``/
+        ``recorded.cost_baseline_sum`` (the stored cumulative sum immediately
+        before the window starts) rather than by patching a single row in
+        place. Hours whose freshly-fetched value exactly matches what's
+        already stored are still recomputed for their sum (needed for
+        correctness once an earlier hour in the window changes) but this is
+        a cheap, idempotent no-op when nothing in the window actually changed.
         """
-        # Convert dates to datetimes for API call
         tz = await dt_util.async_get_time_zone(self.api.get_timezone())
         start = datetime.combine(start_date, datetime.min.time()).replace(tzinfo=tz)
         end = datetime.combine(data_date, datetime.min.time()).replace(tzinfo=tz)
 
-        # Track the initial sum to determine if this is a backfill or update
+        is_backfill = recorded is None
         initial_sum = consumption_sum
 
         try:
@@ -857,10 +744,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             usage_reads = await self.api.async_get_usage_reads(
                 metadata.account, start, end
             )
-        except CannotConnect as err:
-            _LOGGER.warning("Could not fetch statistics data: %s", err)
-            return
-        except ApiException as err:
+        except (CannotConnect, ApiException) as err:
             _LOGGER.warning("Could not fetch statistics data: %s", err)
             return
 
@@ -871,117 +755,136 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 start_date,
                 data_date,
             )
-            # Set last_changed to the last statistic time if we have one
-            if last_stat_dt:
-                last_changed_per_account[metadata.account] = last_stat_dt
-            return
-
-        # Calculate daily totals to identify zero-consumption days (API may return
-        # zeros when data isn't available yet, e.g., during holidays)
-        daily_totals: dict[date, float] = {}
-        for usage_read in usage_reads:
-            d = usage_read.start_time.date()
-            daily_totals.setdefault(d, 0.0)
-            daily_totals[d] += usage_read.consumption
-
-        # Filter out intervals from zero-consumption days
-        zero_days = {d for d, total in daily_totals.items() if total == 0}
-        if zero_days:
-            _LOGGER.warning(
-                "Skipping %d days with zero consumption (data not yet available): %s",
-                len(zero_days),
-                sorted(zero_days),
-            )
-            usage_reads = [
-                i for i in usage_reads if i.start_time.date() not in zero_days
-            ]
-
-        if not usage_reads:
-            _LOGGER.debug("No valid interval data after filtering zero days")
-            # Set last_changed to the last statistic time if we have one
             if last_stat_dt:
                 last_changed_per_account[metadata.account] = last_stat_dt
             return
 
         _LOGGER.debug("Received %d intervals for statistics", len(usage_reads))
 
-        # Aggregate intervals into hourly buckets for consumption and cost
-        is_electric = metadata.account == "ELECTRIC"
-        hourly_consumption, hourly_cost = self._aggregate_hourly_data(
-            usage_reads=usage_reads,
-            metadata=metadata,
-            forecast=forecast,
-            start_date=start_date,
-            is_electric=is_electric,
-            cost_start_date=cost_start_date,
-            existing_hours=existing_hours,
-        )
-
-        # Build statistics with cumulative sums
-        consumption_statistics: list[StatisticData] = []
-        cost_statistics: list[StatisticData] = []
-
-        for hour_start in sorted(hourly_consumption.keys()):
-            consumption = hourly_consumption[hour_start]
-            consumption_sum += consumption
-            consumption_statistics.append(
-                StatisticData(start=hour_start, state=consumption, sum=consumption_sum)
+        # ── Consumption: aggregate into hourly buckets ────────────────────
+        hourly_consumption: dict[datetime, float] = {}
+        for usage_read in sorted(usage_reads, key=lambda i: i.start_time):
+            hour_start = usage_read.start_time.replace(
+                minute=0, second=0, microsecond=0
+            )
+            hourly_consumption[hour_start] = (
+                hourly_consumption.get(hour_start, 0.0) + usage_read.consumption
             )
 
-        if hourly_cost:
-            for hour_start in sorted(hourly_cost.keys()):
-                cost = hourly_cost[hour_start]
-                if cost > 0:
-                    cost_sum += cost
-                    cost_statistics.append(
-                        StatisticData(start=hour_start, state=cost, sum=cost_sum)
+        # ── Cost: fetched directly from Dominion, current billing cycle only ──
+        hourly_cost: dict[datetime, float] = {}
+        if metadata.cost_id and cost_start_date is not None:
+            cost_fetch_start = max(cost_start_date, start_date)
+            if cost_fetch_start <= data_date:
+                try:
+                    _LOGGER.debug("API: async_get_cost_reads")
+                    cost_reads = await self.api.async_get_cost_reads(
+                        metadata.account,
+                        cost_fetch_start,
+                        data_date,
+                        request_delay_seconds=COST_REQUEST_DELAY_SECONDS,
                     )
+                except (CannotConnect, ApiException) as err:
+                    _LOGGER.warning(
+                        "Could not fetch Dominion-reported cost data for %s: %s",
+                        metadata.cost_id,
+                        err,
+                    )
+                    cost_reads = []
 
-        if not consumption_statistics:
+                for hour_start, cost in self._bucket_cost_reads(cost_reads).items():
+                    hourly_cost[hour_start] = hourly_cost.get(hour_start, 0.0) + cost
+
+        if is_backfill:
+            consumption_statistics, consumption_sum = self._build_statistic_rows(
+                hourly_consumption, consumption_sum
+            )
+            cost_statistics, cost_sum = (
+                self._build_statistic_rows(hourly_cost, cost_sum)
+                if metadata.cost_id
+                else ([], cost_sum)
+            )
+            new_hours_count = len(consumption_statistics)
+        else:
+            consumption_statistics, consumption_sum, corrected = (
+                self._build_corrected_statistic_rows(
+                    hourly_consumption,
+                    recorded.consumption_by_hour,
+                    recorded.consumption_baseline_sum,
+                )
+            )
+            cost_statistics, cost_sum = ([], cost_sum)
+            cost_corrected = False
+            if metadata.cost_id:
+                cost_statistics, cost_sum, cost_corrected = (
+                    self._build_corrected_statistic_rows(
+                        hourly_cost,
+                        recorded.cost_by_hour,
+                        recorded.cost_baseline_sum,
+                    )
+                )
+            new_hours_count = len(set(hourly_consumption) - recorded.hours)
+            if corrected:
+                _LOGGER.info(
+                    "Correction detected for %s: Dominion revised one or "
+                    "more previously-recorded hours; rewriting affected "
+                    "statistics from the first changed hour onward.",
+                    metadata.consumption_id,
+                )
+            if cost_corrected:
+                _LOGGER.info(
+                    "Correction detected for %s: Dominion revised one or "
+                    "more previously-recorded hours; rewriting affected "
+                    "statistics from the first changed hour onward.",
+                    metadata.cost_id,
+                )
+
+        if not consumption_statistics and not cost_statistics:
             _LOGGER.debug(
-                "No new statistics to insert for %s "
-                "(all hours may already be recorded)",
+                "No new or corrected statistics for %s "
+                "(lookback window unchanged)",
                 metadata.consumption_id,
             )
             if last_stat_dt:
                 last_changed_per_account[metadata.account] = last_stat_dt
             return
 
-        if existing_hours:
+        if not is_backfill and consumption_statistics:
             _LOGGER.info(
-                "Gap-fill: inserting %d newly-available hours for %s",
+                "Writing %d hour(s) for %s (%d newly-available, %d rewritten "
+                "for sum continuity/correction)",
                 len(consumption_statistics),
                 metadata.consumption_id,
+                new_hours_count,
+                len(consumption_statistics) - new_hours_count,
             )
 
-        # Update last_changed with the latest interval time
         last_changed_per_account[metadata.account] = usage_reads[-1].end_time
 
-        # Create metadata for consumption
-        consumption_metadata = StatisticMetaData(
-            mean_type=StatisticMeanType.NONE,
-            has_sum=True,
-            name=metadata.name_prefix.substitute(stat_type="consumption"),
-            source=DOMAIN,
-            statistic_id=metadata.consumption_id,
-            unit_class=metadata.unit_class,
-            unit_of_measurement=metadata.unit,
-        )
-
         operation_type = "backfill" if initial_sum == 0.0 else "update"
-        _LOGGER.info(
-            "Adding %d hourly statistics for %s (%s, sum=%.3f)",
-            len(consumption_statistics),
-            metadata.consumption_id,
-            operation_type,
-            consumption_sum,
-        )
-        async_add_external_statistics(
-            self.hass, consumption_metadata, consumption_statistics
-        )
 
-        # Add cost statistics for electric accounts
-        if is_electric and metadata.cost_id and cost_statistics:
+        if consumption_statistics:
+            consumption_metadata = StatisticMetaData(
+                mean_type=StatisticMeanType.NONE,
+                has_sum=True,
+                name=metadata.name_prefix.substitute(stat_type="consumption"),
+                source=DOMAIN,
+                statistic_id=metadata.consumption_id,
+                unit_class=metadata.unit_class,
+                unit_of_measurement=metadata.unit,
+            )
+            _LOGGER.info(
+                "Adding %d hourly statistics for %s (%s, sum=%.3f)",
+                len(consumption_statistics),
+                metadata.consumption_id,
+                operation_type,
+                consumption_sum,
+            )
+            async_add_external_statistics(
+                self.hass, consumption_metadata, consumption_statistics
+            )
+
+        if metadata.cost_id and cost_statistics:
             self._push_cost_statistics(
                 metadata.cost_id,
                 metadata.name_prefix.substitute(stat_type="cost"),
@@ -990,175 +893,82 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 cost_sum,
             )
 
-    async def async_recalculate_historic_costs(
-        self,
-        start_date: date,
-        end_date: date,
-        new_options: dict[str, Any],
-    ) -> None:
+    @staticmethod
+    def _build_statistic_rows(
+        hourly_values: dict[datetime, float], running_sum: float
+    ) -> tuple[list[StatisticData], float]:
+        """Build StatisticData rows from hourly values, appending to running_sum."""
+        rows: list[StatisticData] = []
+        for hour_start in sorted(hourly_values.keys()):
+            value = hourly_values[hour_start]
+            running_sum += value
+            rows.append(StatisticData(start=hour_start, state=value, sum=running_sum))
+        return rows, running_sum
+
+    @staticmethod
+    def _build_corrected_statistic_rows(
+        fresh_hourly_values: dict[datetime, float],
+        existing_hourly_values: dict[datetime, float],
+        baseline_sum: float,
+    ) -> tuple[list[StatisticData], float, bool]:
         """
-        Recalculate cost statistics for a historic date range using a new cost mode.
+        Rebuild a lookback window's statistic rows from freshly-fetched values.
 
-        This is the public entry point.  It acquires ``recalculation_lock`` for the
-        entire duration so the options flow can detect a running recalculation and
-        prevent the user from starting a second one.
+        Compares each fetched hour against what's already recorded. If any
+        hour's value has changed (a Dominion correction), every hour from
+        that point forward is rewritten with a recomputed cumulative sum so
+        the ``sum`` column stays consistent. If nothing changed, an empty
+        list is returned so no redundant writes hit the recorder.
 
-        The actual work is delegated to ``_async_recalculate_historic_costs_locked``.
+        Returns (rows_to_write, final_running_sum, corrected).
         """
-        async with self.recalculation_lock:
-            await self._async_recalculate_historic_costs_locked(
-                start_date, end_date, new_options
+        if not fresh_hourly_values:
+            # Nothing fetched for this window; nothing to compare or write.
+            # Recompute what the running sum would be from existing data so
+            # callers have a correct value even when returning no rows.
+            final_sum = baseline_sum
+            for hour_start in sorted(existing_hourly_values.keys()):
+                final_sum += existing_hourly_values[hour_start]
+            return [], final_sum, False
+
+        all_hours = sorted(fresh_hourly_values.keys())
+        corrected = False
+        first_changed_index: int | None = None
+        for i, hour_start in enumerate(all_hours):
+            fresh_value = fresh_hourly_values[hour_start]
+            existing_value = existing_hourly_values.get(hour_start)
+            is_new_hour = hour_start not in existing_hourly_values
+            if is_new_hour:
+                if first_changed_index is None:
+                    first_changed_index = i
+                continue
+            if not _values_match(fresh_value, existing_value):
+                corrected = True
+                if first_changed_index is None:
+                    first_changed_index = i
+
+        if first_changed_index is None:
+            # Every fetched hour already matches what's recorded -- nothing
+            # to write. Report the running sum through the end of the window
+            # for the caller's bookkeeping.
+            final_sum = baseline_sum
+            for hour_start in all_hours:
+                final_sum += fresh_hourly_values[hour_start]
+            return [], final_sum, False
+
+        # Recompute the running sum up to (not including) the first changed
+        # hour using the values already on record, then rebuild every hour
+        # from there forward using the freshly-fetched values.
+        running_sum = baseline_sum
+        for hour_start in all_hours[:first_changed_index]:
+            running_sum += existing_hourly_values.get(
+                hour_start, fresh_hourly_values[hour_start]
             )
 
-    async def _async_recalculate_historic_costs_locked(
-        self,
-        start_date: date,
-        end_date: date,
-        new_options: dict[str, Any],
-    ) -> None:
-        """
-        Recalculate cost statistics from stored consumption data.
+        rows: list[StatisticData] = []
+        for hour_start in all_hours[first_changed_index:]:
+            value = fresh_hourly_values[hour_start]
+            running_sum += value
+            rows.append(StatisticData(start=hour_start, state=value, sum=running_sum))
 
-        For tiered rates the cumulative Wh counter resets at each estimated
-        billing cycle boundary so tier thresholds are applied correctly.
-        The running cost ``sum`` is seeded from the last record before the
-        window to keep the statistic series continuous.
-        """
-        new_cost_mode, new_fixed_rate, rate_schedule = _resolve_cost_config(new_options)
-        if new_cost_mode == COST_MODE_NONE:
-            _LOGGER.info("New cost mode is NONE; skipping recalculation.")
-            return
-
-        is_tiered = new_cost_mode in TIERED_RATE_REGISTRY
-
-        _LOGGER.info(
-            "Starting historic cost recalculation from %s to %s (mode: %s)",
-            start_date,
-            end_date,
-            new_cost_mode,
-        )
-
-        tz = await dt_util.async_get_time_zone(self.api.get_timezone())
-
-        def _to_dt(d: date) -> datetime:
-            return datetime.combine(d, datetime.min.time()).replace(tzinfo=tz)
-
-        window_start = _to_dt(start_date)
-        window_end = _to_dt(end_date + timedelta(days=1))
-
-        # ── 1. Resolve statistic IDs ──────────────────────────────────────────────
-        accounts, service_addr_account_no = await self.api.async_get_accounts()
-        if "ELECTRIC" not in accounts:
-            _LOGGER.info("No ELECTRIC account found; nothing to recalculate.")
-            return
-
-        consumption_id, cost_id, name_prefix = _build_statistic_ids(
-            service_addr_account_no, "ELECTRIC"
-        )
-        assert cost_id is not None
-
-        # ── 2. Estimate billing cycles (tiered rates only) ────────────────────────
-        billing_cycles: list[tuple[date, date]] = []
-        if is_tiered:
-            forecast = await self.api.async_get_forecast()
-            billing_cycles = _estimate_billing_cycles(
-                forecast.start_date,
-                forecast.end_date,
-                start_date,
-                latest=end_date,
-            )
-
-        # ── 3. Fetch consumption rows ─────────────────────────────────────────────
-        # For tiered rates, start from the earliest estimated cycle so the
-        # cumulative Wh counter is correct even when the window is mid-cycle.
-        fetch_start = window_start
-        if billing_cycles:
-            fetch_start = min(fetch_start, _to_dt(billing_cycles[0][0]))
-
-        consumption_rows: list[dict] = (
-            await get_instance(self.hass).async_add_executor_job(
-                statistics_during_period,
-                self.hass,
-                fetch_start,
-                window_end,
-                {consumption_id},
-                "hour",
-                None,
-                {"state"},
-            )
-        ).get(consumption_id, [])
-
-        if not consumption_rows:
-            _LOGGER.warning("No consumption data in %s-%s.", start_date, end_date)
-            return
-
-        # ── 4. Seed running cost sum from last record before the window ───────────
-        pre_cost_sum = 0.0
-        last_cost = await get_instance(self.hass).async_add_executor_job(
-            get_last_statistics,
-            self.hass,
-            1,
-            cost_id,
-            True,
-            {"sum"},
-        )
-        if cost_id in last_cost:
-            last_ts = last_cost[cost_id][0].get("start", 0)
-            if isinstance(last_ts, (int, float)):
-                last_ts_dt = datetime.fromtimestamp(last_ts, tz=dt_util.UTC)
-            else:
-                last_ts_dt = last_ts
-            if last_ts_dt < window_start:
-                pre_cost_sum = float(last_cost[cost_id][0].get("sum") or 0.0)
-
-        # ── 5. Price each row, resetting cumulative Wh at cycle boundaries ────────
-        cost_statistics: list[StatisticData] = []
-        running_sum = pre_cost_sum
-        current_cycle: tuple[date, date] | None = None
-        cumulative_wh = 0.0
-
-        for row in consumption_rows:
-            hour_dt = datetime.fromtimestamp(row["start"], tz=dt_util.UTC)
-            interval_wh = float(row.get("state") or 0.0)
-            row_date = hour_dt.astimezone(tz).date() if tz else hour_dt.date()
-
-            # Reset cumulative Wh at billing cycle boundaries
-            if is_tiered and billing_cycles:
-                row_cycle = _find_billing_cycle_for_date(row_date, billing_cycles)
-                if row_cycle != current_cycle:
-                    current_cycle = row_cycle
-                    cumulative_wh = 0.0
-
-            cost = _calculate_cost_for_wh(
-                interval_wh,
-                hour_dt,
-                cumulative_wh,
-                new_cost_mode,
-                new_fixed_rate,
-                rate_schedule,
-            )
-            cumulative_wh += interval_wh
-
-            # Only emit rows within the requested window (earlier rows are
-            # only fetched to seed the cumulative Wh counter for mid-cycle starts)
-            if cost > 0 and row_date >= start_date:
-                running_sum += cost
-                cost_statistics.append(
-                    StatisticData(start=hour_dt, state=cost, sum=running_sum)
-                )
-
-        if not cost_statistics:
-            _LOGGER.warning(
-                "Recalculation produced no cost data for %s-%s.", start_date, end_date
-            )
-            return
-
-        # ── 6. Upsert into recorder ──────────────────────────────────────────────
-        self._push_cost_statistics(
-            cost_id,
-            name_prefix.substitute(stat_type="cost"),
-            cost_statistics,
-            "recalculation",
-            running_sum,
-        )
-        _LOGGER.info("Historic cost recalculation complete.")
+        return rows, running_sum, corrected

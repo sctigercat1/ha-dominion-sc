@@ -9,7 +9,8 @@
       "invalid_auth": "[%key:common::config_flow::error::invalid_auth%]",
       "invalid_tfa_code": "The security code is incorrect. Please try again.",
       "unknown": "[%key:common::config_flow::error::unknown%]",
-      "invalid_backfill_selection": "It is required to backfill consumption data if you want to backfill cost data. Please try again."
+      "unsupported_accounts": "This Dominion Energy SC login has no open account to use, or Dominion loaded a different account than the one selected. Closed accounts are ignored.",
+      "account_unavailable": "That account is no longer available. Please choose again."
     },
     "step": {
       "user": {
@@ -54,89 +55,33 @@
         },
         "title": "[%key:common::config_flow::title::reauth%]"
       },
-      "cost_mode": {
-        "title": "Cost Calculation Settings",
-        "description": "Select how energy costs are calculated.",
-        "data": {
-          "cost_mode": "Cost calculation method"
-        },
-        "data_description": {
-          "cost_mode": "How to calculate energy costs"
-        }
-      },
       "backfill_options": {
         "title": "Historical Data",
-        "description": "By default, energy data is backfilled from the start of your current billing cycle. You can optionally load 365 days of historical data.\n\nNOTE: You will not be able to change your decision to do an extended backfill later unless you delete and re-add the integration",
+        "description": "By default, energy consumption data is backfilled from the start of your current billing cycle. You can optionally load 365 days of historical consumption data.\n\nCost is always retrieved directly from Dominion Energy's own reported figures and is only ever available for your current, still-open billing cycle -- Dominion does not provide accurate historical cost for prior billing cycles, so cost backfill is not offered here.\n\nNOTE: You will not be able to change your decision to do an extended consumption backfill later unless you delete and re-add the integration",
         "data": {
-          "extended_backfill": "Backfill extra electric and gas consumption data",
-          "extended_cost_backfill": "Backfill extra electric cost data"
+          "extended_backfill": "Backfill extra electric and gas consumption data"
         },
         "data_description": {
-          "extended_backfill": "Load historical electric and gas consumption data for the last 365 days",
-          "extended_cost_backfill": "Calculate estimated cost of electric data for the last 365 days or the effective date of the chosen rate schedule, whichever is later. Accuracy may vary."
+          "extended_backfill": "Load historical electric and gas consumption data for the last 365 days"
         }
       },
-      "cost_mode_fixed_rate": {
-        "title": "Fixed Rate Settings",
-        "description": "Enter the fixed rate applied to all usage.",
+      "select_account": {
+        "title": "Choose an account",
+        "description": "Your login has more than one open account. Choose the one to use.",
         "data": {
-          "fixed_rate": "Fixed rate ($/kWh)"
+          "account": "Account"
         },
         "data_description": {
-          "fixed_rate": "Single rate applied to all kWh consumed"
+          "account": "Usage and cost are read for this account only"
         }
       }
     }
   },
   "options": {
-    "error": {
-      "invalid_date_format": "Invalid date format. Please use YYYY-MM-DD (e.g. 2024-01-15).",
-      "end_before_start": "End date must be on or after the start date.",
-      "end_in_future": "End date cannot be in the future.",
-      "recalculation_in_progress": "A historic cost recalculation is currently running. Please wait for it to finish before changing settings."
-    },
     "step": {
       "init": {
-        "title": "Cost Calculation Settings",
-        "description": "Select how energy costs are calculated.",
-        "data": {
-          "cost_mode": "Cost calculation method"
-        },
-        "data_description": {
-          "cost_mode": "How to calculate energy costs"
-        }
-      },
-      "fixed_rate": {
-        "title": "Fixed Rate Settings",
-        "description": "Enter the fixed rate applied to all usage.",
-        "data": {
-          "fixed_rate": "Fixed rate ($/kWh)"
-        },
-        "data_description": {
-          "fixed_rate": "Single rate applied to all kWh consumed"
-        }
-      },
-      "recalculate_history": {
-        "title": "Recalculate Historic Costs?",
-        "description": "Your cost calculation method is changing from **{old_mode}** to **{new_mode}**.\n\nExisting cost statistics were calculated using the old method. Would you like to recalculate historic cost records to use the new method?\n\nNOTE:\n- If changing to a rate schedule, cost calculation may not be completely accurate as billing cycles must be estimated\n- Cost calculation will be limited to the effective date of the new rate schedule",
-        "data": {
-          "recalculate_history": "Recalculate historic cost statistics"
-        },
-        "data_description": {
-          "recalculate_history": "If enabled, you will be asked to choose a date range for the recalculation"
-        }
-      },
-      "recalculate_date_range": {
-        "title": "Select Recalculation Date Range",
-        "description": "Enter the start and end dates for the historic cost recalculation. Dates must be in YYYY-MM-DD format and cannot be in the future.",
-        "data": {
-          "recalc_start_date": "Start date (YYYY-MM-DD)",
-          "recalc_end_date": "End date (YYYY-MM-DD)"
-        },
-        "data_description": {
-          "recalc_start_date": "The earliest date to recalculate (inclusive)",
-          "recalc_end_date": "The latest date to recalculate (inclusive)"
-        }
+        "title": "Dominion Energy SC",
+        "description": "There are currently no configurable options for this integration. Cost is always retrieved directly from Dominion Energy's own reported figures."
       }
     }
   },
